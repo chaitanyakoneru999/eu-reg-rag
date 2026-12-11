@@ -20,6 +20,10 @@ class Settings(BaseSettings):
     qdrant_path: Path = Path("data/qdrant")
     collection: str = "eu_regs"
 
+    # Indexing
+    sparse_model: str = "Qdrant/bm25"   # fastembed BM25 (keyword side of hybrid search)
+    embed_batch_size: int = 32          # chunks sent to Ollama per request
+
     @property
     def raw_dir(self) -> Path:
         return self.data_dir / "raw"

@@ -46,7 +46,7 @@ def download_one(client: httpx.Client, name: str, celex: str, out_dir: Path, ret
 
             # 2. Validation: every real PDF starts with the bytes "%PDF"
             if not response.content.startswith(b"%PDF"):
-                raise ValueError("response is not a PDF")
+                raise ValueError("response is not a PDF")   
 
             # 3. Atomic write: save to a temp file first, then rename
             tmp = target.with_suffix(".part")
