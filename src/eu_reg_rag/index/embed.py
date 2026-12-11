@@ -1,6 +1,9 @@
 """Embedding helpers: dense vectors (bge-m3 via Ollama) and sparse BM25 vectors (fastembed)."""
 
+import os
 from functools import lru_cache
+
+os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")  # Windows without symlinks: harmless warning
 
 import ollama
 from fastembed import SparseTextEmbedding
@@ -17,7 +20,7 @@ def ollama_client() -> ollama.Client:
 @lru_cache
 def bm25_model() -> SparseTextEmbedding:
     """Loaded once; the first call downloads the small BM25 config (stopwords, stemmer)."""
-    return SparseTextEmbedding(model_name=settings.sparse_model)
+    return SparseTextEmbedding(model_name=settings.sparse_model, cache_dir=str(settings.models_dir))
 
 
 def embed_dense(texts: list[str]) -> list[list[float]]:

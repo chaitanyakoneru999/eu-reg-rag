@@ -70,6 +70,7 @@ def main() -> None:
           f"(dense {dim}-dim + BM25) in {time.time() - start:.0f}s")
     if total != len(chunks):
         print(f"⚠️  expected {len(chunks)} points; run with --recreate to rebuild cleanly")
+    store.close()
 
 
 if __name__ == "__main__":

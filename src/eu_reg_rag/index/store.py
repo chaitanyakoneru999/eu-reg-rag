@@ -1,6 +1,7 @@
 """The vector store behind one small interface, so it can later be swapped for Pinecone (Phase 9)."""
 
 import uuid
+import warnings
 from functools import lru_cache
 
 from qdrant_client import QdrantClient, models
@@ -20,6 +21,12 @@ def get_client() -> QdrantClient:
     Only one process can open the folder at a time."""
     settings.qdrant_path.mkdir(parents=True, exist_ok=True)
     return QdrantClient(path=str(settings.qdrant_path))
+
+
+def close() -> None:
+    """Close the client explicitly (avoids noisy errors when Python shuts down)."""
+    get_client().close()
+    get_client.cache_clear()
 
 
 def point_id(chunk_id: str) -> str:
@@ -44,9 +51,11 @@ def ensure_collection(dense_size: int, recreate: bool = False) -> None:
         # much as rare legal terms
         sparse_vectors_config={SPARSE: models.SparseVectorParams(modifier=models.Modifier.IDF)},
     )
-    for field in INDEXED_FIELDS:
-        # (no effect in local mode, but needed when running against a Qdrant server)
-        client.create_payload_index(name, field, models.PayloadSchemaType.KEYWORD)
+    # Payload indexes speed up filtering on a Qdrant server; local mode ignores them (and warns)
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message="Payload indexes have no effect")
+        for field in INDEXED_FIELDS:
+            client.create_payload_index(name, field, models.PayloadSchemaType.KEYWORD)
 
 
 def existing_hashes() -> dict[str, str]:

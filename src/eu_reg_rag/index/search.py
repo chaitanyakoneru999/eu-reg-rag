@@ -39,6 +39,7 @@ def main() -> None:
         p = hit.payload
         print(f"{rank}. [{hit.score:.3f}] {p['chunk_id']}\n   {p['context_header']}\n"
               f"   {p['text'][:200].replace(chr(10), ' ')}…\n")
+    store.close()
 
 
 if __name__ == "__main__":

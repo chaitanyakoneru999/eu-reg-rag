@@ -32,5 +32,9 @@ class Settings(BaseSettings):
     def processed_dir(self) -> Path:
         return self.data_dir / "processed"
 
+    @property
+    def models_dir(self) -> Path:
+        return self.data_dir / "models"   # downloaded helper models (e.g. BM25 config)
+
 
 settings = Settings()
