@@ -37,7 +37,7 @@ Eight EU laws, downloaded as PDFs from EUR-Lex by CELEX id:
 | 1. Download | `ingest/download.py` | ✅ Done |
 | 2. Parse | `ingest/parse.py` | ✅ Done |
 | 3. Chunk | `ingest/chunk.py` | ✅ Done |
-| 4. Embed + index in Qdrant | `index/` | ⏳ Next |
+| 4. Embed + index in Qdrant (dense + BM25) | `index/` | ✅ Done (cross-refs + definitions next) |
 | 5. Retrieval (hybrid + rerank + expansion) | `retrieve/` | ⬜ Planned |
 | 6. Grounded generation + citation check | `generate/` | ⬜ Planned |
 | 7. Evaluation (golden dev/test set, P@k / R@k / MRR, RAG Triad, ablations) | `eval/` | ⬜ Planned |
@@ -79,6 +79,7 @@ Converts each PDF into a structured `DoclingDocument` (OCR off, table structure 
 - **`context_header`** is a breadcrumb, e.g.
   `AI Act > Chapter III: HIGH-RISK AI SYSTEMS > Section 1: … > Article 6: Classification rules … > Paragraph 2`
 - **`parent_id`** (e.g. `ai_act_art6`) links every chunk to its full article, for small-to-big retrieval later
+- **Built-in validation:** every run checks that recitals and articles run 1…N, and that sections run 1…N within each chapter, with no gaps or duplicates.
 - **Chunk IDs** are stable and readable: `ai_act_art6_p2`, `gdpr_rec51`, `nis2_annexI_part3`, `data_governance_act_rec3_part2`
 
 **Current output:** `data/processed/chunks.jsonl`, with **3,374 chunks** (max 2,500 characters each).
@@ -94,6 +95,15 @@ Converts each PDF into a structured `DoclingDocument` (OCR off, table structure 
 | NIS2 | 46 | 144 | 3 | 388 |
 | Cyber Resilience Act | 71 | 130 | 8 | 484 |
 
+### 4. Index: `index/build_index.py`
+Embeds every chunk and stores it in **Qdrant** (local mode, `data/qdrant/`).
+- **What is embedded:** `context_header + text`, so each paragraph carries its law, chapter and article context
+- **Two named vectors per point:** `dense` (bge-m3, 1,024-dim, cosine) and `bm25` (sparse, fastembed `Qdrant/bm25`, collection created with `Modifier.IDF`, so Qdrant applies IDF at query time)
+- **Payload:** all chunk metadata, usable as filters (`regulation`, `doc_type`, …)
+- **Incremental:** point IDs are UUIDs derived from `chunk_id`; each point stores a `text_hash` (text + model names). Re-runs embed only new or changed chunks and delete removed ones. `--recreate` rebuilds from scratch.
+- **Search** (`index/search.py`): `dense`, `bm25`, or `hybrid` (both, merged with Reciprocal Rank Fusion inside Qdrant)
+- The store sits behind one small interface (`index/store.py`) so it can be swapped for Pinecone later
+
 ---
 
 ## Setup and running
@@ -105,9 +115,13 @@ ollama pull qwen3:8b && ollama pull bge-m3
 uv run python -m eu_reg_rag.ingest.download   # 1. PDFs  -> data/raw/
 uv run python -m eu_reg_rag.ingest.parse      # 2. Docling -> data/processed/docling/
 uv run python -m eu_reg_rag.ingest.chunk      # 3. chunks -> data/processed/chunks.jsonl
+uv run python -m eu_reg_rag.index.build_index  # 4. embeddings -> Qdrant (data/qdrant/)
+
+# try a search: --mode dense | bm25 | hybrid, optional --law gdpr, --type article
+uv run python -m eu_reg_rag.index.search "When is an AI system high-risk?" --mode hybrid
 ```
 
-Every step is idempotent, so re-running only redoes what changed.
+Every step is idempotent, so re-running only redoes what changed. (The first full index build embeds ~3,400 chunks; on CPU that takes about an hour. Later runs re-embed only changed chunks.)
 
 > **Windows:** the scripts print emoji. On a console that isn't UTF-8, set `PYTHONIOENCODING=utf-8` (or use Windows Terminal).
 
@@ -135,6 +149,11 @@ eu-reg-rag/
 │       ├── download.py     step 1: EUR-Lex -> PDFs
 │       ├── parse.py        step 2: PDFs -> DoclingDocument
 │       └── chunk.py        step 3: structure-aware chunks
+│   └── index/
+│       ├── embed.py        dense (bge-m3 via Ollama) + BM25 (fastembed) vectors
+│       ├── store.py        Qdrant: collection, upsert, dense / bm25 / hybrid search
+│       ├── build_index.py  step 4: chunks -> Qdrant (incremental)
+│       └── search.py       command-line search for testing
 ├── scratch/                debugging scripts for exploring Docling output
 ├── tests/                  (empty for now)
 ├── docs/PLAN.md            advanced-RAG roadmap
