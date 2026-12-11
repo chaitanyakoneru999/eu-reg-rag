@@ -2,10 +2,11 @@
 
 import json
 import re
+from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from docling_core.types.doc import DoclingDocument, TableItem
+from docling_core.types.doc import ContentLayer, DoclingDocument, TableItem
 
 from eu_reg_rag.config import settings
 from eu_reg_rag.ingest.parse import write_atomic
@@ -31,6 +32,12 @@ ANNEX_RE = re.compile(r"^ANNEX\s*([IVXLC]*)$")
 SUB_POINT_RE = re.compile(r"^\(([a-z]{1,2}|[ivx]+)\)")   # (a), (b), (iv) -> belongs to current paragraph
 NUMBER_POINT_RE = re.compile(r"^\((\d+)\)")              # (1), (2)       -> a numbered point/definition
 ARTICLE_TITLE_RE = re.compile(r"^Article\s+(\d+[a-z]?)\s+(\S.*)$")  # heading + title on one line
+# A sentence ends at '.' followed by whitespace and a capital letter or '(' — so "No. 1" or "e.g. the" don't split
+# Official Journal page-header bits: language code, publication date, "L 119/1", journal name, ELI link
+PAGE_JUNK_RE = re.compile(r"EN|\d{1,2}\.\d{1,2}\.\d{4}|L \d+/\d+|Official Journal of the European Union|ELI: \S+")
+RECITAL_MARKER_RE = re.compile(r"^\((\d+)\)$")                   # Docling list marker "(12)"
+INLINE_RECITAL_RE = re.compile(r"^\((\d+)\)\s+(\S.*)$", re.DOTALL)  # "(12) text…" in a plain text item
+SENTENCE_END_RE = re.compile(r"(?<=\.)\s+(?=[A-Z(])")
 
 @dataclass
 class Unit:
@@ -82,6 +89,11 @@ def item_text(item, doc: DoclingDocument) -> str:
     return (getattr(item, "text", "") or "").strip()
 
 
+def clean_title(text: str) -> str:
+    """Strip stray PDF artefacts (e.g. a trailing backtick) from a heading title."""
+    return text.strip().strip("`*_").strip()
+
+
 def read_units(doc: DoclingDocument) -> list[Unit]:
     """Read the document top to bottom like a reader with a bookmark."""
     units: list[Unit] = []
@@ -91,17 +103,26 @@ def read_units(doc: DoclingDocument) -> list[Unit]:
     in_body = False      # False while we're still in the recitals
     recital_count = 0
 
-    for item, _level in doc.iterate_items():
+    all_layers = {ContentLayer.BODY, ContentLayer.FURNITURE}
+    for item, _level in doc.iterate_items(included_content_layers=all_layers):
         label = str(item.label)
-        if label in ("footnote", "picture", "page_header", "page_footer"):
-            continue
         text = item_text(item, doc)
         if not text:
             continue
+
+        # Furniture = page headers/footers (junk), EXCEPT real headings Docling hid there by mistake
+        if getattr(item, "content_layer", ContentLayer.BODY) == ContentLayer.FURNITURE:
+            if not (ANNEX_RE.match(text) or ARTICLE_RE.match(text) or CHAPTER_RE.match(text)):
+                continue                  # real junk → skip
+            label = "section_header"      # rescued → treat it as the heading it really is
+
+        if label in ("footnote", "picture", "page_header", "page_footer"):
+            continue
+        if PAGE_JUNK_RE.fullmatch(text):
+            continue                      # page header text Docling left in the body ("EN", "4.5.2016", …)
         page = item.prov[0].page_no if item.prov else None
 
         # ── Headings: move the bookmark ──
-                # ── Headings: move the bookmark ──
         # Docling sometimes labels a heading as plain "text", so we also trust our exact patterns
         looks_like_heading = any(p.match(text) for p in (CHAPTER_RE, SECTION_RE, ARTICLE_RE, ANNEX_RE))
         is_title = waiting_for is not None and label in ("section_header", "text")
@@ -109,7 +130,7 @@ def read_units(doc: DoclingDocument) -> list[Unit]:
             if m := CHAPTER_RE.match(text):
                 chapter, chapter_title, section, section_title = m.group(1), "", "", ""
                 waiting_for, in_body = "chapter", True
-            elif m := SECTION_RE.match(text):   
+            elif m := SECTION_RE.match(text):
                 section, section_title = m.group(1), ""
                 waiting_for = "section"
             elif m := ARTICLE_RE.match(text):
@@ -122,21 +143,19 @@ def read_units(doc: DoclingDocument) -> list[Unit]:
                 current = Unit("annex", m.group(1), page=page)
                 units.append(current)
                 waiting_for, in_body = "annex", True
-                
+
             elif label == "section_header" and (m := ARTICLE_TITLE_RE.match(text)):
-                current = Unit("article", m.group(1), title=m.group(2), chapter=chapter,
+                current = Unit("article", m.group(1), title=clean_title(m.group(2)), chapter=chapter,
                                chapter_title=chapter_title, section=section,
                                section_title=section_title, page=page)
                 units.append(current)
                 waiting_for, in_body = None, True     # title already known, so don't wait for one
             elif waiting_for == "chapter":
-                ...                                   # (existing code, unchanged)
-            elif waiting_for == "chapter":
-                chapter_title, waiting_for = text, None
+                chapter_title, waiting_for = clean_title(text), None
             elif waiting_for == "section":
-                section_title, waiting_for = text, None
+                section_title, waiting_for = clean_title(text), None
             elif waiting_for in ("article", "annex") and current:
-                current.title, waiting_for = text, None
+                current.title, waiting_for = clean_title(text), None
             elif current:
                 current.continue_paragraph(text)   # a sub-heading inside the text
             continue
@@ -145,8 +164,20 @@ def read_units(doc: DoclingDocument) -> list[Unit]:
 
         # ── Before Article 1: recitals ──
         if not in_body:
-            if label == "list_item":
-                recital_count += 1
+            # Docling keeps the printed "(12)" as the item's marker. A list item WITHOUT a marker is
+            # the rest of a recital that was broken across a page, not a new recital.
+            marker = (getattr(item, "marker", "") or "").strip()
+            is_new_recital = label == "list_item" and (
+                bool(RECITAL_MARKER_RE.match(marker)) or (not marker and current is None)
+            )
+            # Sometimes Docling labels a recital as plain text with the number inline: "(4) This …".
+            # Only trust it if it is exactly the next recital number (so "(4)" mid-sentence can't fool us).
+            inline = INLINE_RECITAL_RE.match(text)
+            if not is_new_recital and inline and int(inline.group(1)) == recital_count + 1:
+                is_new_recital, marker, text = True, f"({inline.group(1)})", inline.group(2)
+            if is_new_recital:
+                m = RECITAL_MARKER_RE.match(marker)
+                recital_count = int(m.group(1)) if m else recital_count + 1
                 current = Unit("recital", str(recital_count), page=page)
                 units.append(current)
                 current.new_paragraph(text)
@@ -186,18 +217,39 @@ def context_header(regulation: str, unit: Unit) -> str:
     return " > ".join(parts)
 
 
-def split_long(text: str) -> list[str]:
-    """Rule 3: split a very long paragraph at line breaks into pieces ≤ MAX_CHARS."""
-    if len(text) <= MAX_CHARS:
-        return [text]
+def pack(parts: list[str], sep: str) -> list[str]:
+    """Greedily join parts with `sep` into pieces of at most MAX_CHARS (counting the separator)."""
     pieces, piece = [], ""
-    for line in text.split("\n"):
-        if piece and len(piece) + len(line) > MAX_CHARS:
+    for part in parts:
+        if piece and len(piece) + len(sep) + len(part) > MAX_CHARS:
             pieces.append(piece)
             piece = ""
-        piece = f"{piece}\n{line}" if piece else line
-    pieces.append(piece)
+        piece = f"{piece}{sep}{part}" if piece else part
+    if piece:
+        pieces.append(piece)
     return pieces
+
+
+def split_long(text: str) -> list[str]:
+    """Rule 3: split a very long text into pieces ≤ MAX_CHARS, using the gentlest cut that works:
+    line breaks → sentence ends → semicolons → spaces (last resort)."""
+    if len(text) <= MAX_CHARS:
+        return [text]
+    lines: list[str] = []
+    for line in text.split("\n"):
+        if len(line) <= MAX_CHARS:
+            lines.append(line)
+            continue
+        # Fallback: one line is itself too long → cut it into sentences (each one ≤ MAX_CHARS)
+        units: list[str] = []
+        for sentence in SENTENCE_END_RE.split(line):
+            if len(sentence) <= MAX_CHARS:
+                units.append(sentence)
+                continue
+            for clause in pack(re.split(r"(?<=;)\s+", sentence), " "):
+                units.extend(pack(clause.split(" "), " ") if len(clause) > MAX_CHARS else [clause])
+        lines.extend(pack(units, " "))
+    return pack(lines, "\n")
 
 
 def unit_to_chunks(unit: Unit, regulation: str, celex: str) -> list[Chunk]:
@@ -221,9 +273,14 @@ def unit_to_chunks(unit: Unit, regulation: str, celex: str) -> list[Chunk]:
                      paragraph=paragraph, page=unit.page, parent_id=parent_id,
                      context_header=chunk_header, text=text)
 
-    # Rule 1: small enough (or a recital) → the whole unit is ONE chunk
-    if unit.doc_type == "recital" or len(full_text) <= MAX_CHARS:
+    # Rule 1: small enough → the whole unit is ONE chunk
+    if len(full_text) <= MAX_CHARS:
         return [make(full_text)]
+
+    # Recitals have no numbered paragraphs, so a long one is cut straight into parts
+    if unit.doc_type == "recital":
+        pieces = split_long(full_text)
+        return [make(piece, part=i) for i, piece in enumerate(pieces, start=1)]
 
     # Rule 2: too long → one chunk per paragraph (sub-points stay inside it)
     chunks, carry = [], ""
@@ -241,6 +298,25 @@ def unit_to_chunks(unit: Unit, regulation: str, celex: str) -> list[Chunk]:
     return chunks
 
 
+def check_numbering(units: list[Unit]) -> list[str]:
+    """Built-in validation: recitals and articles must run 1, 2, 3 … N with no gaps or duplicates.
+    A gap means a heading/recital was lost; a duplicate means something was split wrongly."""
+    problems = []
+    for doc_type in ("recital", "article"):
+        numbers = [int(u.number) for u in units if u.doc_type == doc_type and u.number.isdigit()]
+        if not numbers:
+            problems.append(f"no {doc_type}s found")
+            continue
+        seen = Counter(numbers)
+        gaps = sorted(set(range(1, max(numbers) + 1)) - set(numbers))
+        dups = sorted(n for n, count in seen.items() if count > 1)
+        if gaps:
+            problems.append(f"{doc_type} gaps: {gaps}")
+        if dups:
+            problems.append(f"{doc_type} duplicates: {dups}")
+    return problems
+
+
 def main() -> None:
     raw_manifest = json.loads((settings.raw_dir / "manifest.json").read_text(encoding="utf-8"))
     celex_by_name = {s["name"]: s["celex"] for s in raw_manifest}
@@ -251,6 +327,7 @@ def main() -> None:
     all_chunks: list[Chunk] = []
     seen_ids: set[str] = set()
     duplicates = 0
+    failed_checks: dict[str, list[str]] = {}
 
     for entry in entries:
         regulation = entry["name"]
@@ -268,9 +345,13 @@ def main() -> None:
 
         all_chunks.extend(chunks)
 
+        problems = check_numbering(units)
+        if problems:
+            failed_checks[regulation] = problems
+
         counts = {t: sum(1 for u in units if u.doc_type == t) for t in ("article", "recital", "annex")}
         sizes = [len(c.text) for c in chunks] or [0]
-        print(f"✅ {regulation:22} articles={counts['article']:3}  recitals={counts['recital']:3}  "
+        print(f"{'⚠️ ' if problems else '✅'} {regulation:22} articles={counts['article']:3}  recitals={counts['recital']:3}  "
               f"annexes={counts['annex']:2}  chunks={len(chunks):4}  "
               f"avg={sum(sizes) // len(sizes):5} chars  max={max(sizes):5} chars")
 
@@ -281,6 +362,12 @@ def main() -> None:
     print(f"\n📦 {len(all_chunks)} chunks saved to {out_path}")
     if duplicates:
         print(f"⚠️  {duplicates} duplicate IDs were renamed (_dupN). Worth checking why!")
+    if failed_checks:
+        print("\n🚨 Numbering check failed (recitals/articles must run 1…N with no gaps or duplicates):")
+        for regulation, problems in failed_checks.items():
+            print(f"   {regulation}: {'; '.join(problems)}")
+    else:
+        print("🔎 Numbering check passed: recitals and articles run 1…N in every law")
 
 
 if __name__ == "__main__":
