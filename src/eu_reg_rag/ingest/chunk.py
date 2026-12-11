@@ -112,7 +112,7 @@ def read_units(doc: DoclingDocument) -> list[Unit]:
 
         # Furniture = page headers/footers (junk), EXCEPT real headings Docling hid there by mistake
         if getattr(item, "content_layer", ContentLayer.BODY) == ContentLayer.FURNITURE:
-            if not (ANNEX_RE.match(text) or ARTICLE_RE.match(text) or CHAPTER_RE.match(text)):
+            if not any(p.match(text) for p in (ANNEX_RE, ARTICLE_RE, CHAPTER_RE, SECTION_RE)):
                 continue                  # real junk → skip
             label = "section_header"      # rescued → treat it as the heading it really is
 
@@ -314,6 +314,15 @@ def check_numbering(units: list[Unit]) -> list[str]:
             problems.append(f"{doc_type} gaps: {gaps}")
         if dups:
             problems.append(f"{doc_type} duplicates: {dups}")
+
+    # Sections restart in every chapter: the sections used inside one chapter must be 1…N too
+    sections_by_chapter: dict[str, set[int]] = {}
+    for u in units:
+        if u.doc_type == "article" and u.section.isdigit():
+            sections_by_chapter.setdefault(u.chapter, set()).add(int(u.section))
+    for chapter, sections in sections_by_chapter.items():
+        if gaps := sorted(set(range(1, max(sections) + 1)) - sections):
+            problems.append(f"chapter {chapter} section gaps: {gaps}")
     return problems
 
 
