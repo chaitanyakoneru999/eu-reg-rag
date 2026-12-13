@@ -42,7 +42,8 @@ Eight EU laws, downloaded as PDFs from EUR-Lex by CELEX id:
 | 4. Embed + index in Qdrant (dense + BM25) | `index/` | ✅ Done |
 | 5. Retrieval (hybrid + rerank + expansion) | `retrieve/` | ⬜ Planned |
 | 6. Grounded generation + citation check | `generate/` | ⬜ Planned |
-| 7. Evaluation (golden dev/test set, P@k / R@k / MRR, RAG Triad, ablations) | `eval/` | ⬜ Planned |
+| 7a. Golden set + retrieval eval (P@k / R@k / MRR) | `eval/` | ✅ Done (baseline) |
+| 7b. Generation eval (RAG Triad, refusals, ablations) | `eval/` | ⬜ Planned |
 | 8. API + UI + LangSmith tracing | `app/` | ⬜ Planned |
 | 9. Distributed ingestion (local workers → AWS) | `workers/`, `infra/` | ⬜ Planned |
 
@@ -82,11 +83,11 @@ Converts each PDF into a structured `DoclingDocument` (OCR off, table structure 
   `AI Act > Chapter III: HIGH-RISK AI SYSTEMS > Section 1: … > Article 6: Classification rules … > Paragraph 2`
 - **`parent_id`** (e.g. `ai_act_art6`) links every chunk to its full article, for small-to-big retrieval later
 - **Paragraph / point numbering** also comes from Docling's printed markers (`1.`, `(12)`), so chunk `gdpr_art4_p11` really is GDPR Article 4, point (11). Marker-less fragments (a point broken by a page) are joined back; nested numbered lists stay inside their paragraph; plain-text paragraphs with an inline `3.` are recognised.
-- **Reading-order repair:** a Docling error that moved the `CHAPTER I / Article 1` heading block to the end of its page (Cyber Resilience Act) is detected and put back.
-- **Built-in validation:** every run checks that recitals and articles run 1…N, sections run 1…N within each chapter, and numbered paragraphs run 1…N within each article, with no gaps or duplicates.
+- **Reading-order repair:** a Docling error that put the `CHAPTER I / Article 1` heading block *after* body text (after Article 2 in the Cyber Resilience Act; after Article 1's own paragraphs in the Data Governance Act) is detected and put back.
+- **Built-in validation:** every run checks that recitals and articles run 1…N, sections run 1…N within each chapter, and numbered paragraphs run 1…N within each article, with no gaps or duplicates; and that no article or annex is left empty (text attached somewhere else).
 - **Chunk IDs** are stable and readable: `ai_act_art6_p2`, `gdpr_rec51`, `nis2_annexI_part3`, `data_governance_act_rec3_part2`
 
-**Current output:** `data/processed/chunks.jsonl`, with **3,371 chunks** (max 2,500 characters each).
+**Current output:** `data/processed/chunks.jsonl`, with **3,375 chunks** (max 2,500 characters each).
 
 | Law | Articles | Recitals | Annexes | Chunks |
 |---|---|---|---|---|
@@ -95,7 +96,7 @@ Converts each PDF into a structured `DoclingDocument` (OCR off, table structure 
 | DSA | 93 | 156 | 0 | 412 |
 | DMA | 54 | 109 | 1 | 322 |
 | Data Act | 50 | 119 | 0 | 350 |
-| Data Governance Act | 38 | 63 | 0 | 189 |
+| Data Governance Act | 38 | 63 | 0 | 193 |
 | NIS2 | 46 | 144 | 3 | 388 |
 | Cyber Resilience Act | 71 | 130 | 8 | 485 |
 
@@ -123,6 +124,29 @@ Embeds every chunk and stores it in **Qdrant** (local mode, `data/qdrant/`).
 - **Search** (`index/search.py`): `dense`, `bm25`, or `hybrid` (both, merged with Reciprocal Rank Fusion inside Qdrant)
 - The store sits behind one small interface (`index/store.py`) so it can be swapped for Pinecone later
 
+### 5. Evaluation: `eval/`
+**Golden set:** 63 hand-written questions, each labelled with the articles/annexes (`parent_id`s) that answer it, plus a short expected answer for later generation scoring. Every label was checked against the chunk text.
+- Questions use everyday wording, not the law's wording ("Can I make a company delete everything it holds about me?"), so retrieval can't win by copying words
+- **Types:** lookup 28 · definition 10 · cross-reference 8 · multi-law comparison 7 · **unanswerable 10 (16 %)**
+- **Split 70/30, stratified by type:** `golden_dev.jsonl` (45) for tuning, `golden_test.jsonl` (18) for final numbers only
+
+**`run_eval.py`** scores retrieval at **article level**: the top 30 chunks are collapsed to distinct parent articles (first-seen order), then compared with the labels → **Precision@k, Recall@k, Hit@k, MRR**, per question type, plus p50 retrieval latency. Unanswerable questions are skipped here (they're for the refusal rate later). Each run is saved to `data/eval/`.
+
+**Baseline (dev, k = 5, no reranker or expansion yet):**
+
+| Mode | P@5 | R@5 | Hit@5 | MRR | p50 latency |
+|---|---|---|---|---|---|
+| Dense (bge-m3) | 0.216 | **0.855** | **0.921** | **0.739** | 0.09 s |
+| BM25 | 0.095 | 0.368 | 0.447 | 0.313 | 0.06 s |
+| Hybrid (RRF) | 0.195 | 0.789 | 0.868 | 0.688 | 0.16 s |
+
+What it shows:
+- **Plain RRF hybrid is *worse* than dense alone.** BM25 is good on law wording (finds GDPR Art. 17 for "right to erasure") but weak on everyday questions, and equal-weight RRF lets its noise push good dense results down → Phase 3: weighted fusion and a reranker.
+- **Cross-reference questions are the weakest (R@5 0.67):** Art. 11 is found but Annex IV isn't, Art. 51 but not Annex XIII → Phase 4: follow the cross-reference graph.
+- **Recitals crowd out articles** (the Data Act device-data question got 5 recitals) → parent expansion / article preference.
+- **No law named → wrong law** ("algorithm rejects my loan" retrieved AI Act, not GDPR Art. 22) → Phase 2 router.
+- P@5 is capped low by design: most questions have 1–2 relevant articles, so the best possible P@5 is 0.2–0.4.
+
 ---
 
 ## Setup and running
@@ -140,6 +164,9 @@ uv run python -m eu_reg_rag.index.build_index  # 4. embeddings -> Qdrant (data/q
 
 # try a search: --mode dense | bm25 | hybrid, optional --law gdpr, --type article
 uv run python -m eu_reg_rag.index.search "When is an AI system high-risk?" --mode hybrid
+
+# 5. retrieval eval on the dev split (all modes); --split test only for final numbers
+uv run python -m eu_reg_rag.eval.run_eval -k 5
 ```
 
 Every step is idempotent, so re-running only redoes what changed. (The first full index build embeds ~3,400 chunks; on CPU that takes about an hour. Later runs re-embed only changed chunks.)
@@ -172,11 +199,15 @@ eu-reg-rag/
 │   │   ├── chunk.py        step 3: structure-aware chunks
 │   │   ├── xrefs.py        step 3b: cross-reference graph
 │   │   └── definitions.py  step 3c: definitions glossary + term lookup
-│   └── index/
-│       ├── embed.py        dense (bge-m3 via Ollama) + BM25 (fastembed) vectors
-│       ├── store.py        Qdrant: collection, upsert, dense / bm25 / hybrid search
-│       ├── build_index.py  step 4: chunks -> Qdrant (incremental)
-│       └── search.py       command-line search for testing
+│   ├── index/
+│   │   ├── embed.py        dense (bge-m3 via Ollama) + BM25 (fastembed) vectors
+│   │   ├── store.py        Qdrant: collection, upsert, dense / bm25 / hybrid search
+│   │   ├── build_index.py  step 4: chunks -> Qdrant (incremental)
+│   │   └── search.py       command-line search for testing
+│   └── eval/
+│       ├── golden_dev.jsonl    45 questions for tuning
+│       ├── golden_test.jsonl   18 held-out questions
+│       └── run_eval.py     step 5: P@k / R@k / Hit@k / MRR per mode and type
 ├── docs/PLAN.md            advanced-RAG roadmap
 └── data/                   git-ignored: raw PDFs, parsed docs, chunks, Qdrant
 ```

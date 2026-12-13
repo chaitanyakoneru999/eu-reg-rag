@@ -46,10 +46,9 @@ Chunking quality issues found and fixed:
 - **Oversized chunks:** long recitals are split into parts, and `split_long` falls back from line breaks to sentences, then semicolons, then spaces. Max chunk size is now 2,500 characters (it was 8,010).
 - **Page-header junk** (`EN`, publication dates, "Official Journal…") is filtered out of chunk text.
 - **Chapter titles** now appear in breadcrumbs, and stray characters are stripped from titles.
+- **Paragraph/point numbers** come from Docling's printed markers, page-broken points are rejoined, and a Docling reading-order error (Article 1 heading block placed after body text, in the CRA and the DGA) is repaired. Validation now also covers sections per chapter, paragraphs per article, and empty articles/annexes.
 
-- **Paragraph/point numbers** come from Docling's printed markers, page-broken points are rejoined, and a Docling reading-order error (CRA Article 1) is repaired. Validation now also covers sections per chapter and paragraphs per article.
-
-Current output: **3,371 chunks**.
+Current output: **3,375 chunks**.
 
 ### Phase 1: Indexing ✅ done
 Built: dense + BM25 (IDF) index in Qdrant, cross-reference graph (2,641 references, 129 between laws in the corpus), definitions glossary (307 definitions). Details in the [README](../README.md).
@@ -105,6 +104,8 @@ Plain Python control flow; no agent framework needed at this size.
 
 ### Phase 7: Evaluation (runs alongside every phase)
 This is what makes the project credible.
+
+**Status:** golden set (63 questions, 45 dev / 18 test) and the retrieval eval (`eval/run_eval.py`) are built. Dev baseline at k = 5: dense R@5 0.855 / MRR 0.739, BM25 0.368 / 0.313, plain RRF hybrid 0.789 / 0.688. Hybrid losing to dense is the first thing Phase 3 has to fix. Full table and analysis in the [README](../README.md). The test split hasn't been run yet: it gets run once, for the final ablation table.
 
 **Golden question set**
 - 100–150 questions across five types: lookup · definition · cross-reference · multi-law comparison · **unanswerable** (**at least 15%** unanswerable).
@@ -191,8 +192,9 @@ infra/       Dockerfile, AWS setup (S3, SQS, Fargate, DynamoDB)  (Phase 9b)
 0. Finish chunking (recitals + oversized chunks)       ✅ done
 1. Embed + index (dense + BM25 stored together)        -> baseline works        ✅ done
    cross-reference graph + definitions glossary                                  ✅ done
-2. Golden set (~50 questions to start, dev/test split) -> baseline numbers       <- we are here
-3. + BM25 hybrid (IDF!) -> + reranker                  -> measure each, incl. latency
+2. Golden set (~50 questions to start, dev/test split) -> baseline numbers       ✅ done (63 questions)
+3. + BM25 hybrid (IDF!) -> + reranker                  -> measure each, incl. latency   <- we are here
+   (baseline: plain RRF hybrid < dense, so try weighted fusion / rerank first)
 4. + parent expansion, cross-refs, definitions
 5. + rule router -> LLM router, query splitting, CRAG loop
 6. Serving: FastAPI + UI + LangSmith tracing

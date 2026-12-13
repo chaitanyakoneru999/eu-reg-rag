@@ -103,21 +103,22 @@ def clean_title(text: str) -> str:
 
 def repair_reading_order(items: list) -> list:
     """Fix one known Docling reading-order error: the 'CHAPTER I / … / Article 1 / title' heading
-    block placed at the END of its page instead of right after the enacting formula
-    ("HAVE ADOPTED THIS REGULATION:"). Seen in the Cyber Resilience Act. Moves the block back."""
+    block placed AFTER body text instead of right after the enacting formula
+    ("HAVE ADOPTED THIS REGULATION:"). Seen in the Cyber Resilience Act (block after Article 2)
+    and the Data Governance Act (block after Article 1's own paragraphs). Moves the block back."""
     texts = [(getattr(i, "text", "") or "").strip() for i in items]
     enact = next((k for k, t in enumerate(texts) if ENACTING_RE.search(t)), None)
     if enact is None:
         return items
-    articles = [k for k, t in enumerate(texts[enact:], start=enact) if ARTICLE_RE.match(t)]
-    if not articles or texts[articles[0]] == "Article 1":
-        return items                                       # normal order
-    late = next((k for k in articles[1:6] if texts[k] == "Article 1"), None)
+    late = next((k for k, t in enumerate(texts[enact:], start=enact) if t == "Article 1"), None)
     if late is None:
         return items
     start = late
     while start > 0 and str(items[start - 1].label) == "section_header":
         start -= 1                                         # include "CHAPTER I", its title, …
+    between = items[enact + 1:start]
+    if not any(getattr(i, "content_layer", ContentLayer.BODY) == ContentLayer.BODY for i in between):
+        return items                                       # normal order: nothing real in between
     end = late + 2 if late + 1 < len(items) and str(items[late + 1].label) == "section_header" else late + 1
     block = items[start:end]
     rest = items[:start] + items[end:]
@@ -378,6 +379,12 @@ def check_numbering(units: list[Unit]) -> list[str]:
     for chapter, sections in sections_by_chapter.items():
         if gaps := sorted(set(range(1, max(sections) + 1)) - sections):
             problems.append(f"chapter {chapter} section gaps: {gaps}")
+
+    # A heading with no text means its content was attached somewhere else
+    empty = [f"{u.doc_type} {u.number}" for u in units
+             if u.doc_type in ("article", "annex") and not any("".join(lines).strip() for _, lines in u.paragraphs)]
+    if empty:
+        problems.append(f"empty (text lost): {empty}")
 
     # Numbered paragraphs/points inside an article must run 1, 2, 3 … too
     broken = [u.number for u in units if u.doc_type == "article"
