@@ -47,9 +47,12 @@ Chunking quality issues found and fixed:
 - **Page-header junk** (`EN`, publication dates, "Official Journal…") is filtered out of chunk text.
 - **Chapter titles** now appear in breadcrumbs, and stray characters are stripped from titles.
 
-Current output: **3,374 chunks**.
+- **Paragraph/point numbers** come from Docling's printed markers, page-broken points are rejoined, and a Docling reading-order error (CRA Article 1) is repaired. Validation now also covers sections per chapter and paragraphs per article.
 
-### Phase 1: Indexing ⏳ in progress (dense + BM25 index ✅; cross-refs, definitions next)
+Current output: **3,371 chunks**.
+
+### Phase 1: Indexing ✅ done
+Built: dense + BM25 (IDF) index in Qdrant, cross-reference graph (2,641 references, 129 between laws in the corpus), definitions glossary (307 definitions). Details in the [README](../README.md).
 - **Contextual embedding.** Embed `context_header + text`, not just `text`. Then "Paragraph 3" carries "AI Act > High-risk > Article 6" with it. It costs nothing at query time.
 - **Dense and sparse vectors in Qdrant**, stored as two named vectors on the same point:
   - dense: `bge-m3` via Ollama
@@ -170,7 +173,7 @@ Keep the **vector store behind one small interface** (`upsert`, `hybrid_search`,
 
 ```
 src/eu_reg_rag/
-  ingest/    download ✅, parse ✅, chunk ✅, xrefs, definitions
+  ingest/    download ✅, parse ✅, chunk ✅, xrefs ✅, definitions ✅
   index/     embed.py, store.py (Qdrant | Pinecone behind one interface), build_index.py
   retrieve/  rules.py, router.py, hybrid.py, rerank.py, expand.py
   generate/  prompt.py, answer.py, verify.py
@@ -187,8 +190,8 @@ infra/       Dockerfile, AWS setup (S3, SQS, Fargate, DynamoDB)  (Phase 9b)
 ```
 0. Finish chunking (recitals + oversized chunks)       ✅ done
 1. Embed + index (dense + BM25 stored together)        -> baseline works        ✅ done
-   cross-reference graph + definitions glossary                                  <- we are here
-2. Golden set (~50 questions to start, dev/test split) -> baseline numbers
+   cross-reference graph + definitions glossary                                  ✅ done
+2. Golden set (~50 questions to start, dev/test split) -> baseline numbers       <- we are here
 3. + BM25 hybrid (IDF!) -> + reranker                  -> measure each, incl. latency
 4. + parent expansion, cross-refs, definitions
 5. + rule router -> LLM router, query splitting, CRAG loop

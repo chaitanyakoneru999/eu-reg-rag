@@ -1,7 +1,7 @@
 [project]
 name = "eu-reg-rag"
 version = "0.1.0"
-description = "Add your description here"
+description = "Local advanced RAG over 8 EU digital regulations"
 readme = "README.md"
 authors = [
     { name = "Chaitanya Koneru", email = "chaitanyakoneru999@gmail.com" }

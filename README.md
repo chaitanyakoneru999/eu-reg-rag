@@ -37,7 +37,9 @@ Eight EU laws, downloaded as PDFs from EUR-Lex by CELEX id:
 | 1. Download | `ingest/download.py` | ✅ Done |
 | 2. Parse | `ingest/parse.py` | ✅ Done |
 | 3. Chunk | `ingest/chunk.py` | ✅ Done |
-| 4. Embed + index in Qdrant (dense + BM25) | `index/` | ✅ Done (cross-refs + definitions next) |
+| 3b. Cross-reference graph | `ingest/xrefs.py` | ✅ Done |
+| 3c. Definitions glossary | `ingest/definitions.py` | ✅ Done |
+| 4. Embed + index in Qdrant (dense + BM25) | `index/` | ✅ Done |
 | 5. Retrieval (hybrid + rerank + expansion) | `retrieve/` | ⬜ Planned |
 | 6. Grounded generation + citation check | `generate/` | ⬜ Planned |
 | 7. Evaluation (golden dev/test set, P@k / R@k / MRR, RAG Triad, ablations) | `eval/` | ⬜ Planned |
@@ -79,21 +81,38 @@ Converts each PDF into a structured `DoclingDocument` (OCR off, table structure 
 - **`context_header`** is a breadcrumb, e.g.
   `AI Act > Chapter III: HIGH-RISK AI SYSTEMS > Section 1: … > Article 6: Classification rules … > Paragraph 2`
 - **`parent_id`** (e.g. `ai_act_art6`) links every chunk to its full article, for small-to-big retrieval later
-- **Built-in validation:** every run checks that recitals and articles run 1…N, and that sections run 1…N within each chapter, with no gaps or duplicates.
+- **Paragraph / point numbering** also comes from Docling's printed markers (`1.`, `(12)`), so chunk `gdpr_art4_p11` really is GDPR Article 4, point (11). Marker-less fragments (a point broken by a page) are joined back; nested numbered lists stay inside their paragraph; plain-text paragraphs with an inline `3.` are recognised.
+- **Reading-order repair:** a Docling error that moved the `CHAPTER I / Article 1` heading block to the end of its page (Cyber Resilience Act) is detected and put back.
+- **Built-in validation:** every run checks that recitals and articles run 1…N, sections run 1…N within each chapter, and numbered paragraphs run 1…N within each article, with no gaps or duplicates.
 - **Chunk IDs** are stable and readable: `ai_act_art6_p2`, `gdpr_rec51`, `nis2_annexI_part3`, `data_governance_act_rec3_part2`
 
-**Current output:** `data/processed/chunks.jsonl`, with **3,374 chunks** (max 2,500 characters each).
+**Current output:** `data/processed/chunks.jsonl`, with **3,371 chunks** (max 2,500 characters each).
 
 | Law | Articles | Recitals | Annexes | Chunks |
 |---|---|---|---|---|
-| AI Act | 113 | 180 | 13 | 769 |
-| GDPR | 99 | 173 | 0 | 459 |
-| DSA | 93 | 156 | 0 | 413 |
+| AI Act | 113 | 180 | 13 | 768 |
+| GDPR | 99 | 173 | 0 | 457 |
+| DSA | 93 | 156 | 0 | 412 |
 | DMA | 54 | 109 | 1 | 322 |
-| Data Act | 50 | 119 | 0 | 348 |
-| Data Governance Act | 38 | 63 | 0 | 191 |
+| Data Act | 50 | 119 | 0 | 350 |
+| Data Governance Act | 38 | 63 | 0 | 189 |
 | NIS2 | 46 | 144 | 3 | 388 |
-| Cyber Resilience Act | 71 | 130 | 8 | 484 |
+| Cyber Resilience Act | 71 | 130 | 8 | 485 |
+
+### 3b. Cross-reference graph: `ingest/xrefs.py`
+Finds every reference to an Article or Annex and works out which law it points to → `data/processed/xrefs.jsonl`.
+- Handles `Article 6(2)`, `Articles 23 to 31`, `Articles 32 and 33`, `Annex III`, `Article 3, point (49)` (→ links to that exact point's chunk)
+- Resolves the act: no act named / "of this Regulation" → same law; "of Regulation (EU) 2016/679" → GDPR (from the CELEX ids); TFEU, TEU, the Charter, Protocols, "thereof" and other acts → kept, marked as outside the corpus
+- **2,641 references:** 2,081 within the same law, **129 between laws in the corpus** (e.g. Cyber Resilience Act → NIS2 / AI Act, Data Act → GDPR), 431 to acts outside it
+- **Built-in validation:** a resolved target that doesn't exist is reported and dropped
+- `load_graph()` gives `parent_id → [referenced parent_ids]`, e.g. `ai_act_art6 → [ai_act_annexI, ai_act_annexIII, ai_act_art7, …]`
+
+### 3c. Definitions glossary: `ingest/definitions.py`
+Extracts every legally defined term from each law's "Definitions" article → `data/processed/definitions.jsonl`.
+- **307 definitions** (AI Act 68, GDPR 26, DSA 24, DMA 33, Data Act 43, DGA 21, NIS2 41, CRA 51), each with its law, article, point number, chunk and full text
+- Handles aliases (`'domain name system' or 'DNS'`) and grouped terms (`'microenterprises', 'small enterprises' and 'medium-sized enterprises' mean …`)
+- **Built-in validation:** each law's points must run 1…N (or a, b, c…) without gaps
+- `find_terms(text, regulations)` finds defined terms in a question or passage: whole words, longest match first ('high-risk' doesn't trigger 'risk'), per law. 41 terms are defined in more than one law, so always filter by law when you can.
 
 ### 4. Index: `index/build_index.py`
 Embeds every chunk and stores it in **Qdrant** (local mode, `data/qdrant/`).
@@ -115,6 +134,8 @@ ollama pull qwen3:8b && ollama pull bge-m3
 uv run python -m eu_reg_rag.ingest.download   # 1. PDFs  -> data/raw/
 uv run python -m eu_reg_rag.ingest.parse      # 2. Docling -> data/processed/docling/
 uv run python -m eu_reg_rag.ingest.chunk      # 3. chunks -> data/processed/chunks.jsonl
+uv run python -m eu_reg_rag.ingest.xrefs      # 3b. cross-references -> data/processed/xrefs.jsonl
+uv run python -m eu_reg_rag.ingest.definitions  # 3c. glossary -> data/processed/definitions.jsonl
 uv run python -m eu_reg_rag.index.build_index  # 4. embeddings -> Qdrant (data/qdrant/)
 
 # try a search: --mode dense | bm25 | hybrid, optional --law gdpr, --type article
@@ -145,17 +166,17 @@ All settings live in `src/eu_reg_rag/config.py` and can be overridden in `.env` 
 eu-reg-rag/
 ├── src/eu_reg_rag/
 │   ├── config.py           settings (pydantic-settings, .env)
-│   └── ingest/
-│       ├── download.py     step 1: EUR-Lex -> PDFs
-│       ├── parse.py        step 2: PDFs -> DoclingDocument
-│       └── chunk.py        step 3: structure-aware chunks
+│   ├── ingest/
+│   │   ├── download.py     step 1: EUR-Lex -> PDFs
+│   │   ├── parse.py        step 2: PDFs -> DoclingDocument
+│   │   ├── chunk.py        step 3: structure-aware chunks
+│   │   ├── xrefs.py        step 3b: cross-reference graph
+│   │   └── definitions.py  step 3c: definitions glossary + term lookup
 │   └── index/
 │       ├── embed.py        dense (bge-m3 via Ollama) + BM25 (fastembed) vectors
 │       ├── store.py        Qdrant: collection, upsert, dense / bm25 / hybrid search
 │       ├── build_index.py  step 4: chunks -> Qdrant (incremental)
 │       └── search.py       command-line search for testing
-├── scratch/                debugging scripts for exploring Docling output
-├── tests/                  (empty for now)
 ├── docs/PLAN.md            advanced-RAG roadmap
 └── data/                   git-ignored: raw PDFs, parsed docs, chunks, Qdrant
 ```

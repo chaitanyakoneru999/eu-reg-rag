@@ -35,6 +35,9 @@ ARTICLE_TITLE_RE = re.compile(r"^Article\s+(\d+[a-z]?)\s+(\S.*)$")  # heading + 
 # A sentence ends at '.' followed by whitespace and a capital letter or '(' — so "No. 1" or "e.g. the" don't split
 # Official Journal page-header bits: language code, publication date, "L 119/1", journal name, ELI link
 PAGE_JUNK_RE = re.compile(r"EN|\d{1,2}\.\d{1,2}\.\d{4}|L \d+/\d+|Official Journal of the European Union|ELI: \S+")
+INLINE_PARAGRAPH_RE = re.compile(r"^(\d+)\.\s+(\S.*)$", re.DOTALL)  # "3. text…" in a plain text item
+ENACTING_RE = re.compile(r"HAVE? ADOPTED THIS (?:REGULATION|DIRECTIVE)")  # end of recitals
+PARAGRAPH_MARKER_RE = re.compile(r"^\(?(\d+)[.)]$")              # Docling marker "1." or "(12)"
 RECITAL_MARKER_RE = re.compile(r"^\((\d+)\)$")                   # Docling list marker "(12)"
 INLINE_RECITAL_RE = re.compile(r"^\((\d+)\)\s+(\S.*)$", re.DOTALL)  # "(12) text…" in a plain text item
 SENTENCE_END_RE = re.compile(r"(?<=\.)\s+(?=[A-Z(])")
@@ -52,10 +55,14 @@ class Unit:
     page: int | None = None
     paragraphs: list = field(default_factory=list)   # list of (number, [lines])
     last_number: int = 0
+    marker_style: str = ""        # "dot" ("1.") or "paren" ("(1)"): whichever numbers this unit's paragraphs
 
-    def new_paragraph(self, text: str) -> None:
+    def new_paragraph(self, text: str, number: int | None = None) -> None:
         match = NUMBER_POINT_RE.match(text)
-        self.last_number = int(match.group(1)) if match else self.last_number + 1
+        if number is not None:
+            self.last_number = number                 # the printed number (Docling marker)
+        else:
+            self.last_number = int(match.group(1)) if match else self.last_number + 1
         self.paragraphs.append((self.last_number, [text]))
 
     def continue_paragraph(self, text: str) -> None:
@@ -94,6 +101,29 @@ def clean_title(text: str) -> str:
     return text.strip().strip("`*_").strip()
 
 
+def repair_reading_order(items: list) -> list:
+    """Fix one known Docling reading-order error: the 'CHAPTER I / … / Article 1 / title' heading
+    block placed at the END of its page instead of right after the enacting formula
+    ("HAVE ADOPTED THIS REGULATION:"). Seen in the Cyber Resilience Act. Moves the block back."""
+    texts = [(getattr(i, "text", "") or "").strip() for i in items]
+    enact = next((k for k, t in enumerate(texts) if ENACTING_RE.search(t)), None)
+    if enact is None:
+        return items
+    articles = [k for k, t in enumerate(texts[enact:], start=enact) if ARTICLE_RE.match(t)]
+    if not articles or texts[articles[0]] == "Article 1":
+        return items                                       # normal order
+    late = next((k for k in articles[1:6] if texts[k] == "Article 1"), None)
+    if late is None:
+        return items
+    start = late
+    while start > 0 and str(items[start - 1].label) == "section_header":
+        start -= 1                                         # include "CHAPTER I", its title, …
+    end = late + 2 if late + 1 < len(items) and str(items[late + 1].label) == "section_header" else late + 1
+    block = items[start:end]
+    rest = items[:start] + items[end:]
+    return rest[:enact + 1] + block + rest[enact + 1:]
+
+
 def read_units(doc: DoclingDocument) -> list[Unit]:
     """Read the document top to bottom like a reader with a bookmark."""
     units: list[Unit] = []
@@ -104,11 +134,12 @@ def read_units(doc: DoclingDocument) -> list[Unit]:
     recital_count = 0
 
     all_layers = {ContentLayer.BODY, ContentLayer.FURNITURE}
-    for item, _level in doc.iterate_items(included_content_layers=all_layers):
+    items = repair_reading_order([i for i, _ in doc.iterate_items(included_content_layers=all_layers)])
+    for item in items:
         label = str(item.label)
         text = item_text(item, doc)
-        if not text:
-            continue
+        if not text or ENACTING_RE.search(text):
+            continue                      # (the enacting formula is not part of any recital/article)
 
         # Furniture = page headers/footers (junk), EXCEPT real headings Docling hid there by mistake
         if getattr(item, "content_layer", ContentLayer.BODY) == ContentLayer.FURNITURE:
@@ -188,10 +219,34 @@ def read_units(doc: DoclingDocument) -> list[Unit]:
         # ── Inside an Article / Annex: paragraphs ──
         if current is None:
             continue
-        if label == "list_item" and not SUB_POINT_RE.match(text):
-            current.new_paragraph(text)          # new paragraph, definition or annex point
+        if label != "list_item":
+            # Docling sometimes labels a numbered paragraph as plain text: "3. The contract …".
+            # Only trust it if it is exactly the next paragraph number.
+            inline = INLINE_PARAGRAPH_RE.match(text)
+            if (inline and current.marker_style in ("", "dot")
+                    and int(inline.group(1)) == current.last_number + 1):
+                current.marker_style = "dot"
+                current.new_paragraph(inline.group(2), int(inline.group(1)))
+            else:
+                current.continue_paragraph(text)  # plain text continues the current paragraph
+            continue
+        # Docling keeps the printed number as the marker: "1." (paragraph) or "(12)" (point/definition)
+        marker = (getattr(item, "marker", "") or "").strip()
+        if m := PARAGRAPH_MARKER_RE.match(marker):
+            style, number = ("paren" if marker.startswith("(") else "dot"), int(m.group(1))
+            current.marker_style = current.marker_style or style
+            if style != current.marker_style:
+                current.continue_paragraph(text)  # a nested numbered list inside a paragraph
+            elif number > current.last_number:
+                current.new_paragraph(text, number)   # the printed number (a jump = a real gap)
+            else:
+                current.new_paragraph(text)       # numbering restarts (e.g. annex sections): count on
+        elif SUB_POINT_RE.match(marker) or SUB_POINT_RE.match(text):
+            current.continue_paragraph(text)     # sub-point (a)/(b) stays inside its paragraph
+        elif not marker and text[:1].islower():
+            current.continue_paragraph(text)     # no marker + lowercase = rest of a point broken by a page
         else:
-            current.continue_paragraph(text)     # sub-point (a)/(b) or continuation text
+            current.new_paragraph(text)          # unnumbered list item (bullet, annex line): count it
 
     return units
 
@@ -323,6 +378,14 @@ def check_numbering(units: list[Unit]) -> list[str]:
     for chapter, sections in sections_by_chapter.items():
         if gaps := sorted(set(range(1, max(sections) + 1)) - sections):
             problems.append(f"chapter {chapter} section gaps: {gaps}")
+
+    # Numbered paragraphs/points inside an article must run 1, 2, 3 … too
+    broken = [u.number for u in units if u.doc_type == "article"
+              and (nums := [n for n, _ in u.paragraphs if n is not None])
+              and nums != list(range(1, len(nums) + 1))]
+    if broken:
+        problems.append(f"articles with paragraph numbering gaps: {broken[:10]}"
+                        + (f" (+{len(broken) - 10} more)" if len(broken) > 10 else ""))
     return problems
 
 
